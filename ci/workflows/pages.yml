@@ -1,0 +1,63 @@
+name: pages
+
+# Publishes site/ to GitHub Pages (needs Settings > Pages > Source: GitHub Actions).
+# With anonymous=true it instead builds an anonymized copy (config.anonymous.js,
+# identifying-string check) and uploads it as the "site-anonymous" artifact for
+# an anonymous host; it never deploys that copy to this account's Pages URL,
+# because the URL itself would name the account.
+on:
+  push:
+    branches: [main]
+    paths: ["site/**", "ci/workflows/pages.yml"]
+  workflow_dispatch:
+    inputs:
+      anonymous:
+        description: "Build the anonymous copy instead of deploying"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare site
+        run: |
+          pip install --quiet pyyaml numpy
+          if [ "${{ inputs.anonymous }}" = "true" ]; then
+            tools/build_site.sh _site --anonymous
+            python3 tools/check_anonymity.py _site --strict
+          else
+            tools/build_site.sh _site
+            python3 tools/check_anonymity.py _site
+          fi
+      - if: ${{ inputs.anonymous }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: site-anonymous
+          path: _site
+      - if: ${{ !inputs.anonymous }}
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    if: ${{ !inputs.anonymous }}
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
