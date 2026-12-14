@@ -15,11 +15,17 @@ try {
     const page = await browser.newPage({ viewport: { width, height: 900 } });
     const errors = []; page.on("pageerror", (e) => errors.push(e.message));
     await page.goto(`http://localhost:${port}/guide.html`);
-    await page.waitForSelector("#g-examples .g-ex");
+    await page.waitForSelector("#g-examples .g-ex", { state: "attached" });
+    // Docs layout: one section at a time; the start page shows first.
+    if (!(await page.isVisible("#start")) || await page.isVisible("#device")) fail("start section should show alone");
+    await page.click('.doc-nav a[href="#license"]', { force: true }).catch(() => page.evaluate(() => { location.hash = "license"; }));
+    if (width === 375) await page.evaluate(() => { location.hash = "license"; });
+    await page.waitForSelector("#license.on");
+    if (await page.isVisible("#start")) fail("start should hide when a section opens");
     const meta = await page.evaluate(async () => (await fetch("data/meta.json")).json());
     if ((await page.$$eval("#g-devices tbody tr", (r) => r.length)) !== meta.tiers.length) fail("one device row per tier");
     if ((await page.$$eval("#g-examples .g-ex", (r) => r.length)) !== 6) fail("six worked examples");
-    // Every example links to the quick finder with a q= hash the finder understands.
+    // Every example links to the model finder with a q= hash it understands.
     const links = await page.$$eval("#g-examples .open a", (a) => a.map((x) => x.getAttribute("href")));
     if (links.length !== 6 || links.some((h) => !/^index\.html#q=[^,]+,[^,]+,(commercial|any)$/.test(h))) fail("example links: " + links);
     if ((await page.$$eval("#g-quant-tiles .tile", (t) => t.length)) < 3) fail("expected quantization tiles");
@@ -31,12 +37,15 @@ try {
     if (!/guide\.html/.test(await page.getAttribute("nav a[aria-current]", "href"))) fail("nav should mark the guide");
     const over = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     if (over > 2) fail(`page scrolls sideways by ${over}px at ${width}px`);
-    // The first example opens the quick finder on the same device, task and license.
+    // The first example opens the model finder on the same device, task and license.
     if (width === 1200) {
+      await page.evaluate(() => { location.hash = "examples"; });
+      await page.waitForSelector("#examples.on");
       await page.click("#g-examples .g-ex:first-child .open a");
-      await page.waitForSelector("#qf-out .pick, #qf-out .qf-empty");
+      await page.waitForSelector("#areas input:checked");
       const q = links[0].split("#q=")[1].split(",");
-      const got = await page.evaluate(() => ["qf-tier", "qf-task", "qf-lic"].map((i) => document.getElementById(i).value));
+      const got = await page.evaluate(() => [document.querySelector("#hw input:checked")?.value, document.querySelector('#areas input[name="task"]:checked')?.value,
+        document.querySelector("#lic-use input:checked")?.value === "commercial_ab" ? "commercial" : "any"]);
       if (got.join() !== q.map(decodeURIComponent).join()) fail(`finder opened on ${got} not ${q}`);
     }
     if (errors.length) fail("page errors: " + errors.join("; "));
