@@ -20,7 +20,7 @@
   // gives the practical size at 4-bit instead (about 9B on a 16 GB machine).
   const edgeSizeText = (e) => (e?.fit_tiers?.length ? "about 9B parameters at 4-bit" : fmtB(e?.max_params ?? EDGE_MAX) + " parameters");
   const UNIT = { gen_tok_s: "tok/s", pp_tok_s: "prompt tok/s", rtfx: "× real time", rtf: "RTF", s_per_image: "s/image", s_per_video: "s/video" };
-  const st = { atlas: null, meta: null, sample: false, sub: null, lic: new Set(["A", "B", "C", "D", "E"]), fitsOnly: false, showLarge: false, q: "", hw: "all", fam: "", evf: "all", limit: 40, index: null, cache: {}, demoIds: new Set() };
+  const st = { atlas: null, meta: null, sample: false, sub: null, lic: new Set(["A", "B", "C", "D", "E"]), fitsOnly: false, showLarge: false, q: "", hw: "all", fam: "", evf: "all", ctx: 4096, kvq8: false, limit: 40, index: null, cache: {}, demoIds: new Set() };
 
   async function getJson(url) { const r = await fetch(url); if (!r.ok) throw new Error(url + " " + r.status); return r.json(); }
 
@@ -66,6 +66,8 @@
     st.evf = ["speed", "quality", "any"].includes(p.get("ev")) ? p.get("ev") : "all";
     st.hw = st.meta.tiers.some((t) => t.id === p.get("hw")) ? p.get("hw") : p.get("hw") === "all" ? "all" : defaultHw();
     st.fam = p.get("fam") || "";
+    st.ctx = CTX_OPTS.some((o) => o.label === p.get("ctx")) ? CTX_OPTS.find((o) => o.label === p.get("ctx")).tokens : 4096;
+    st.kvq8 = p.get("kv") === "q8";
   }
   function writeHash() {
     const p = new URLSearchParams({ task: st.sub });
@@ -75,6 +77,8 @@
     if (st.evf !== "all") p.set("ev", st.evf);
     p.set("hw", st.hw);
     if (st.fam) p.set("fam", st.fam);
+    if (st.ctx !== 4096) p.set("ctx", CTX_OPTS.find((o) => o.tokens === st.ctx).label);
+    if (st.kvq8) p.set("kv", "q8");
     history.replaceState(null, "", "#" + p.toString());
   }
 
@@ -121,6 +125,53 @@
   const shortName = (mid) => mid.split("/").pop();
   function scoreClass(v) { return v == null ? "" : v >= 90 ? "s5" : v >= 75 ? "s4" : v >= 60 ? "s3" : v >= 40 ? "s2" : "s1"; }
 
+  // ---------- context length and KV cache (text tasks) ----------
+  // The pipeline fits every text file at a 4,096-token 16-bit KV cache (config/pipeline.yaml memory_model):
+  //   need = file + overhead + KV(4k).  KV(4k) is recovered as min_mem_gb - disk_gb - overhead, scales linearly
+  // with context and halves at 8 bits; a flash-attention mask buffer of ctx x 512 x 2 bytes is added above 4k
+  // (same model as paper/longctx.py, which reproduces the snapshot's fit at 4k). The model's native window
+  // (context_length) must cover the context. Everything here is PREDICTED.
+  const CTX_OPTS = [
+    { tokens: 4096, label: "4k", name: "A few pages", hint: "up to about 4,000 tokens; what the atlas assumes" },
+    { tokens: 32768, label: "32k", name: "A long report or chat", hint: "about 32,000 tokens" },
+    { tokens: 131072, label: "128k", name: "A whole book", hint: "about 128,000 tokens" },
+  ];
+  const NATIVE_MIN = { 4096: 0, 32768: 32000, 131072: 128000 };
+  // Tasks whose models keep a KV cache that grows with the context: text, and vision-language models
+  // (records with a native window; their image tokens share the same cache).
+  const CTX_TASKS = /^(text\.|vision\.vqa$|vision\.reasoning$|multimodal\.generalist$)/;
+  const ctxTask = () => CTX_TASKS.test(st.sub);
+  const ctxOn = () => ctxTask() && (st.ctx !== 4096 || st.kvq8);
+  // Same per-area runtime overhead as pipeline/classify.py (memory_model.overhead_gb[area], 0.5 GB default).
+  const overheadGb = (r) => st.meta.memory_model.overhead_gb?.[r.area] ?? st.meta.memory_model.overhead_gb_text;
+  function needGb(r) {
+    const mm = st.meta.memory_model; if (!mm || r.min_mem_gb == null || r.disk_gb == null) return null;
+    const oh = overheadGb(r), kv4k = Math.max(0, r.min_mem_gb - r.disk_gb - oh);
+    return r.disk_gb + oh + kv4k * (st.ctx / mm.kv_context_tokens) * (st.kvq8 ? 0.5 : 1) + Math.max(0, st.ctx - mm.kv_context_tokens) * 512 * 2 / 1e9;
+  }
+  const bitsOf = (r) => r.bits_per_weight || r.quant_bits || 16;
+  // Re-check one cell: among the files that fit at 4k, keep the largest that still fits (fewer than 3.5 bits never counts).
+  function refit(c, recs) {
+    if (c.feasibility === "no" || !c.best_variant_id) return c;
+    const tier = st.meta.tiers.find((t) => t.id === c.compute_tier); const u = tier?.usable_mem_gb;
+    if (u == null) return c;
+    const frac = st.meta.memory_model.fits_fraction;
+    const cands = [c.best_variant_id, ...(c.alternatives || [])].map((id) => recs[id]).filter((r) => r && bitsOf(r) >= 3.5)
+      .filter((r) => (r.context_length || 0) >= NATIVE_MIN[st.ctx])
+      .map((r) => ({ r, need: needGb(r) })).filter((x) => x.need != null && x.need <= u)
+      .sort((a, b) => (a.r.id === c.best_variant_id ? -1 : 0) - (b.r.id === c.best_variant_id ? -1 : 0) || bitsOf(b.r) - bitsOf(a.r));
+    // Same preference as the pipeline where possible: keep its pick if it still fits, else the most bits.
+    const x = cands[0];
+    if (!x) return { ...c, feasibility: "no", best_variant_id: null, refit: true };
+    const same = x.r.id === c.best_variant_id;
+    const ns = x.r.norm_score?.[c.sub_area];
+    return { ...c, refit: true, need_gb: x.need, feasibility: x.need <= frac * u ? "fits" : "tight", best_variant_id: x.r.id,
+      quant_label: same ? c.quant_label : String(x.r.quant_type || "").toUpperCase(),
+      norm_score: same ? c.norm_score : ns?.value ?? null,
+      speed: same ? c.speed : (x.r.speed?.[c.compute_tier] || null),
+      alternatives: cands.slice(1).map((y) => y.r.id) };
+  }
+
   // ---------- controls (left sidebar) ----------
   // Every filter is a list of plain options; the chosen one is a checked radio button.
   const radio = (name, value, label, checked, extra = "") =>
@@ -145,6 +196,8 @@
     };
     $("areas").onchange = (e) => { if (e.target.name !== "task") return; st.sub = e.target.value; st.limit = 40; syncControls(); render(); };
     $("lic-boxes").onchange = (e) => { e.target.checked ? st.lic.add(e.target.value) : st.lic.delete(e.target.value); st.limit = 40; syncControls(); render(); };
+    $("ctx").onchange = (e) => { st.ctx = +e.target.value; st.limit = 40; render(); };
+    $("kv-q8").onchange = (e) => { st.kvq8 = e.target.checked; st.limit = 40; render(); };
     $("fits-only").onchange = (e) => { st.fitsOnly = e.target.checked; render(); };
     $("show-large").onchange = (e) => { st.showLarge = e.target.checked; render(); };
     $("ev-filter").onchange = (e) => { st.evf = e.target.value; st.limit = 40; render(); };
@@ -152,7 +205,7 @@
     $("fam").onchange = (e) => { if (e.target.name !== "fam") return; st.fam = e.target.value; st.limit = 40; render(); };
     $("fam").onclick = (e) => { if (e.target.closest("[data-fam-more]")) { st.famOpen = !st.famOpen; fillFamilies(st._famModels || []); } };
     $("reset").onclick = () => {
-      Object.assign(st, { lic: new Set("ABCDE"), fitsOnly: false, showLarge: false, q: "", hw: defaultHw(), fam: "", evf: "all", limit: 40 });
+      Object.assign(st, { lic: new Set("ABCDE"), fitsOnly: false, showLarge: false, q: "", hw: defaultHw(), fam: "", evf: "all", ctx: 4096, kvq8: false, limit: 40 });
       $("search").value = ""; syncControls(); render();
     };
     $("filters-toggle").onclick = () => {
@@ -187,6 +240,9 @@
     $("lic-use").innerHTML = LIC.USE_PRESETS.map((u) => radio("lic-use", u.id, esc(u.label), preset?.id === u.id, u.hint ? `<span class="opt-hint">${esc(u.hint)}</span>` : "")).join("")
       + (preset ? "" : radio("lic-use", "custom", "My own pick of license types", true, `<span class="opt-hint">${[...st.lic].sort().map((t) => LIC.TIERS[t]?.short || t).join(", ") || "none"}</span>`));
     $("lic-boxes").querySelectorAll("input").forEach((i) => (i.checked = st.lic.has(i.value)));
+    $("ctx-group").hidden = !ctxTask();
+    $("ctx").innerHTML = CTX_OPTS.map((o) => radio("ctx", o.tokens, esc(o.name), st.ctx === o.tokens, `<span class="opt-hint">${esc(o.hint)}</span>`)).join("");
+    $("kv-q8").checked = st.kvq8;
     $("fits-only").checked = st.fitsOnly;
     $("show-large").checked = st.showLarge;
     $("ev-filter").value = st.evf;
@@ -194,7 +250,7 @@
   // Mobile "Filters" button label and the "Clear all filters" link follow the state.
   function syncSummary() {
     const key = [...st.lic].sort().join("");
-    const n = (st.fam ? 1 : 0) + (key !== "ABCDE" ? 1 : 0) + (st.fitsOnly ? 1 : 0) + (st.showLarge ? 1 : 0) + (st.evf !== "all" ? 1 : 0) + (st.q ? 1 : 0);
+    const n = (st.fam ? 1 : 0) + (key !== "ABCDE" ? 1 : 0) + (st.fitsOnly ? 1 : 0) + (st.showLarge ? 1 : 0) + (st.evf !== "all" ? 1 : 0) + (st.q ? 1 : 0) + (st.ctx !== 4096 ? 1 : 0) + (st.kvq8 ? 1 : 0);
     $("reset").hidden = !n;
     const tier = st.meta.tiers.find((t) => t.id === st.hw);
     $("filters-toggle").textContent = `Filters: ${subMeta(st.sub).name} · ${tier ? tier.name : "all devices"}${n ? ` · ${n} more` : ""}`;
@@ -256,20 +312,23 @@
         ${sm.benchmark_gap ? '<span class="badge warn" title="No maintained open benchmark covers this task well">benchmark gap</span>' : ""}</h2>
       <p class="task-def">${esc(sm.definition || "")}</p>
       <details class="how-scored"><summary>How the score works for this task</summary>
+      <p class="small">On each benchmark below, the best open-weight model at full precision counts as 100% and every other model is a share of it. With two benchmarks, the score is their weighted average. <a href="guide.html#scores">More on reading a score</a>.</p>
       ${sm.metrics?.length ? `<p class="small">Scored on: ${sm.metrics.map((m) => esc(m.name) + (m.weight ? ` (weight ${m.weight})` : "")).join("; ")}.</p>` : ""}
       ${overall && overall.reference_scope === "measured_edge" ? `<p class="small">100% = <strong>${esc(overall.model_id)}</strong>, the best edge model this project measured (as of ${esc(overall.as_of)}). No open state-of-the-art score is available for this task, so scores here are <strong>% of the best measured edge model</strong>.</p>` : ""}
       ${overall && overall.reference_scope !== "measured_edge" ? `<p class="small">100% = <strong>${esc(overall.model_id)}</strong>, the best open-weight model for this task as of ${esc(overall.as_of)}${commercial && commercial.model_id !== overall.model_id ? `; best commercially usable model (license tier A or B): <strong>${esc(commercial.model_id)}</strong>` : ""}.</p>` : ""}
       ${edgeRef ? `<p class="small">Best edge model (runs on the edge hardware set): <strong>${esc(edgeRef.model_id)}</strong>.</p>` : ""}
       ${sm.notes ? `<p class="small muted">${esc(sm.notes)}</p>` : ""}</details>`;
 
-    const cells = st.atlas.cells.filter((c) => c.sub_area === st.sub);
+    let cells = st.atlas.cells.filter((c) => c.sub_area === st.sub);
+    if (ctxOn()) { const recs = recById(); cells = cells.map((c) => refit(c, recs)); }
     const cellAt = new Map(cells.map((c, i) => [c.model_id + "|" + c.compute_tier, i]));
     const recsByModel = new Map();
     for (const r of st.atlas.records) { if (!recsByModel.has(r.model_id)) recsByModel.set(r.model_id, []); recsByModel.get(r.model_id).push(r); }
     st._recsByModel = recsByModel;
     // Schema 0.3.0: reference (over the edge bound) models have records but no cells.
     const refIds = st.atlas.records.filter((r) => r.sub_area === st.sub && r.role === "reference").map((r) => r.model_id);
-    let models = [...new Set([...cells.map((c) => c.model_id), ...refIds])].map(modelInfo)
+    const allInfo = [...new Set([...cells.map((c) => c.model_id), ...refIds])].map(modelInfo);
+    let models = allInfo
       .filter((m) => st.lic.has(m.lic || "E"))
       .filter((m) => !st.q || m.id.toLowerCase().includes(st.q) || FAM.familyOf(m.rec).toLowerCase().includes(st.q));
     models.forEach((m) => (m.fam = FAM.familyOf(m.rec)));
@@ -306,6 +365,8 @@
     st._cells = cells;
 
     drawShortlist(models, hwCell, best);
+    drawLicenseGap(allInfo, hwCell);
+    drawMoeOffload(allInfo);
     $("matrix-title").textContent = st.hw === "all" ? "Compare all models across devices" : `See all ${models.filter((m) => !m.large).length} models that fit`;
     if (st.hw === "all") $("all-models").open = true;
     $("large-note").textContent = nLarge && !st.showLarge ? `${nLarge} larger reference model${nLarge === 1 ? "" : "s"} hidden; tick "Show bigger models for comparison" under More options.` : "";
@@ -336,6 +397,8 @@
   // Shortlist: top five edge models for the chosen device, as cards. Ranking = the device's
   // score (% of best open model), then speed; models with no score yet come last and say so.
   const fileUrl = (r, m) => { const repo = r.variant_repo_id || m.id; return repo ? `https://huggingface.co/${repo}${r.variant_file ? "/blob/main/" + r.variant_file : ""}` : ""; };
+  // Tasks where the guide advises the 8-bit file when it fits (one measured GPQA pair, guide.html#eight-bit).
+  const EIGHT_BIT_TASKS = new Set(["text.reasoning"]);
   function drawShortlist(models, hwCell, best) {
     const box = $("shortlist");
     const sm = subMeta(st.sub);
@@ -355,7 +418,7 @@
       return `<li class="pick">
         <div class="pick-head"><span class="pick-rank">${k + 1}</span>
           <div><a class="pick-name" href="https://huggingface.co/${esc(m.id)}" target="_blank" rel="noopener">${esc(shortName(m.id))}</a>
-          <div class="small muted">${esc(m.fam)} · ${fmtParams(m.params)}${r.min_mem_gb != null ? ` · needs ${esc(r.min_mem_gb >= 10 ? Math.round(r.min_mem_gb) : r.min_mem_gb.toFixed(1))} GB` : ""}</div></div></div>
+          <div class="small muted">${esc(m.fam)} · ${fmtParams(m.params)}${m.active && m.active < m.params ? ` <span title="Mixture of experts: only part of the model works on each word. Counted as fitting only if the whole file fits; with expert offloading it can run on less memory, more slowly.">(${fmtParams(m.active)} active)</span>` : ""}${(c.need_gb ?? r.min_mem_gb) != null ? ` · needs ${esc((c.need_gb ?? r.min_mem_gb) >= 10 ? Math.round(c.need_gb ?? r.min_mem_gb) : (c.need_gb ?? r.min_mem_gb).toFixed(1))} GB` : ""}</div></div></div>
         <dl class="pick-facts">
           <dt>Quality</dt><dd>${c.norm_score != null ? `<span class="scorebar" aria-hidden="true"><span style="width:${Math.min(100, Math.round(c.norm_score))}%"></span></span><strong>${Math.round(c.norm_score)}%</strong> ${ev(ns?.evidence_level || c.evidence_level)}` : '<span class="muted">no score yet</span>'}</dd>
           <dt>Speed</dt><dd>${sp}</dd>
@@ -366,7 +429,61 @@
     const unscored = top.filter((m) => hwCell(m.id)?.norm_score == null).length;
     box.innerHTML = `<h2>Top 3 for ${esc(sm.name.toLowerCase())} on ${esc(tier.name)}</h2>
       <p class="small muted">Quality is % of the best open model for this task. ${ev("MEASURED")} measured here, ${ev("PUBLISHED")} published, ${ev("PREDICTED")} predicted.${unscored ? ` ${unscored === top.length ? "None of these has" : unscored + " of these have"} a quality score yet, so ${unscored === top.length ? "they are" : "those are"} ordered by speed.` : ""}</p>
+      ${ctxOn() ? `<p class="small hint">Fit re-checked for ${esc(CTX_OPTS.find((o) => o.tokens === st.ctx).hint.replace(/;.*/, ""))}${st.kvq8 ? " with the conversation stored at 8 bits" : ""} ${ev("PREDICTED")}. Speeds are still measured at about 4,000 tokens, so expect slower replies.</p>` : ""}
+      ${EIGHT_BIT_TASKS.has(st.sub) ? `<p class="small hint">For long step-by-step reasoning, take the 8-bit file (<code>Q8_0</code>) if it fits: it is where 4-bit files lost the most in the atlas's tests. <a href="guide.html#eight-bit">Why</a>.</p>` : ""}
       <ol class="picks">${top.map(card).join("")}</ol>`;
+  }
+
+  // License trade-off on the chosen device: best scored model of any license vs the best commercially
+  // usable one (license tier A or B), whatever the license filter says, so the cost of the license is visible.
+  function drawLicenseGap(all, hwCell) {
+    const box = $("shortlist");
+    if (st.hw === "all" || !box.querySelector(".picks")) return;
+    const fit = all.filter((m) => !m.large).map((m) => ({ m, c: hwCell(m.id) }))
+      .filter((x) => x.c && x.c.feasibility !== "no" && x.c.best_variant_id && x.c.norm_score != null)
+      .sort((a, b) => b.c.norm_score - a.c.norm_score);
+    if (!fit.length) return;
+    const top = fit[0], com = fit.find((x) => "AB".includes(x.m.lic || "E"));
+    const nm = (x) => `<strong>${esc(shortName(x.m.id))}</strong> (${Math.round(x.c.norm_score)}%)`;
+    let msg;
+    if ("AB".includes(top.m.lic || "E")) msg = `The best-scoring model here, ${nm(top)}, is also commercially usable: the license costs nothing on this task.`;
+    else if (!com) msg = `The best-scoring model here, ${nm(top)}, is not cleared for commercial use, and no commercially usable model with a score fits this device.`;
+    else msg = `License trade-off: the best-scoring model of any license is ${nm(top)}; the best commercially usable one (license tier A or B) is ${nm(com)}, ${Math.round(top.c.norm_score - com.c.norm_score)} points lower.`;
+    box.insertAdjacentHTML("beforeend", `<p class="small lic-gap">${msg} <a href="guide.html#license">About licenses</a>.</p>`);
+  }
+
+  // Mixture-of-experts models too big to load whole: llama.cpp-style runtimes can keep the experts a
+  // token does not use on the SSD and read them in as needed. The atlas does not credit that in its fit
+  // rule, so these are listed apart, never ranked with the models that fit. Assumption (not measured):
+  // a 4-bit file (Q4_K_M, about 4.85 bits per weight) at most twice the usable memory, so that at least
+  // half of it stays in memory, plus the conversation memory at the chosen context. Scores are those of the
+  // full-precision model, an upper bound for a 4-bit file.
+  const Q4_BPW = 4.85;
+  function drawMoeOffload(all) {
+    const box = $("shortlist");
+    if (st.hw === "all" || !ctxTask() || !box.querySelector(".picks, h2")) return;
+    const tier = st.meta.tiers.find((t) => t.id === st.hw); const u = tier?.usable_mem_gb;
+    if (u == null) return;
+    const list = all.filter((m) => m.large && m.active && m.params && m.active < 0.5 * m.params && st.lic.has(m.lic || "E"))
+      .map((m) => {
+        const r = m.rec, q4 = m.params * Q4_BPW / 8 / 1e9, act = m.active * Q4_BPW / 8 / 1e9;
+        const oh = st.meta.memory_model.overhead_gb?.[r.area] ?? 0.5;
+        const kv = r.min_mem_gb != null && r.disk_gb != null ? Math.max(0, r.min_mem_gb - r.disk_gb - oh) * (st.ctx / 4096) * (st.kvq8 ? 0.5 : 1) : null;
+        const sc = r.norm_score?.[st.sub];
+        return { m, q4, act, kv, oh, score: sc && sc.value != null && sc.evidence_level !== "PREDICTED" ? sc.value : null, ev: sc?.evidence_level };
+      })
+      .filter((x) => x.kv != null && x.q4 > u && x.q4 <= 2 * u && x.act + x.kv + x.oh <= u && (r => (r.context_length || 0) >= NATIVE_MIN[st.ctx])(x.m.rec))
+      .sort((a, b) => (b.score ?? -1) - (a.score ?? -1));
+    if (!list.length) return;
+    const gb = (v) => (v >= 10 ? Math.round(v) : v.toFixed(1));
+    box.insertAdjacentHTML("beforeend", `<details class="moe-off small"><summary>${list.length} bigger mixture-of-experts model${list.length === 1 ? "" : "s"} might run here with expert offloading ${ev("PREDICTED")}</summary>
+      <p>These models are too big to load whole, but only a few of their "experts" work on each word. Some runtimes (llama.cpp, for example) can keep the rest on the SSD and read them in as needed.
+      The atlas does not count that as a fit and has not measured it. The list assumes the 4-bit file is at most twice the memory this device can spare, so at least half of it stays in memory.
+      Expect them to run more slowly than a model that fits, by an amount that depends on the SSD and on how the experts are cached. Scores are for the full-size model, so a 4-bit file will be somewhat lower.</p>
+      <ul>${list.slice(0, 8).map((x) => `<li><a href="https://huggingface.co/${esc(x.m.id)}" target="_blank" rel="noopener">${esc(shortName(x.m.id))}</a>
+        · ${fmtParams(x.m.params)} (${fmtParams(x.m.active)} active) · 4-bit file about ${gb(x.q4)} GB
+        · ${x.score != null ? `up to ${Math.round(x.score)}% ${ev(x.ev)}` : '<span class="muted">no score yet</span>'} · ${LIC.badge(x.m.lic, x.m.rec.license_treatment_note)}</li>`).join("")}</ul>
+      ${list.length > 8 ? `<p class="muted">and ${list.length - 8} more.</p>` : ""}</details>`);
   }
 
   // Family dropdown: named families by model count, then other publishers (account names).
@@ -424,9 +541,9 @@
       <p class="small muted">Variant <code>${esc(r.id)}</code>${r.variant_file ? `, file <code>${esc(r.variant_file)}</code>` : ""}.
         ${r.notes ? esc(r.notes) : ""}</p>
       <div class="grid">
-        <div><h3>Fit</h3><p>${esc(c.quant_label)} · ${esc(c.feasibility)} · disk ${esc(r.disk_gb)} GB · needs about ${esc(r.min_mem_gb)} GB memory ${ev(r.evidence?.min_mem_gb)}</p>
+        <div><h3>Fit</h3><p>${esc(c.quant_label)} · ${esc(c.feasibility)} · disk ${esc(r.disk_gb)} GB · needs about ${esc(c.need_gb != null ? c.need_gb.toFixed(2) : r.min_mem_gb)} GB memory${c.need_gb != null ? ` at ${esc(CTX_OPTS.find((o) => o.tokens === st.ctx).label)} tokens${st.kvq8 ? ", 8-bit conversation memory" : ""}` : ""} ${ev(c.need_gb != null ? "PREDICTED" : r.evidence?.min_mem_gb)}</p>
           ${c.alternatives?.length ? `<p class="small">Other variants that fit: ${c.alternatives.map((a) => `<code>${esc(a.split("::")[1])}</code>`).join(", ")}</p>` : ""}
-          ${c.run ? `<h3>How to run</h3><p class="small">${esc(c.run.backend)}</p>${c.run.command ? `<pre>${esc(c.run.command)}</pre>` : ""}` : ""}</div>
+          ${c.run ? `<h3>How to run</h3><p class="small">${esc(c.run.backend)}</p>${c.run.command ? `<pre>${esc(c.refit ? c.run.command.replace(/-c 4096\b/, "-c " + st.ctx) + (st.kvq8 ? " -fa on -ctk q8_0 -ctv q8_0" : "") : c.run.command)}</pre>` : ""}` : ""}</div>
         <div><h3>Score</h3><p>${c.norm_score != null ? `${Math.round(c.norm_score)}% of the best ${st.refScope === "measured_edge" ? "measured edge" : "open"} model` : "No score"} ${ev(ns?.evidence_level)}
           ${ns ? `<span class="small muted">(method ${esc(ns.method)}, ${Math.round(ns.coverage * 100)}% of metric weight covered)</span>` : ""}</p>
           ${c.norm_score_commercial != null ? `<p class="small">${Math.round(c.norm_score_commercial)}% of the best commercially usable model (license tier A or B).</p>` : ""}

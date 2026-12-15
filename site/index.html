@@ -6,6 +6,7 @@
   <title>Open-Weight Model Atlas</title>
   <meta name="description" content="Which open-weight model to use for your task, hardware and license: compute tier by model matrices with quantization, speed and license tiers.">
   <script src="theme.js"></script>
+  <script src="counter.js" defer></script>
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="atlas.css">
   <link rel="stylesheet" href="kit.css">
@@ -42,6 +43,12 @@
     <fieldset class="f-group">
       <legend class="f-head">Model family</legend>
       <div id="fam" class="f-list"></div>
+    </fieldset>
+    <fieldset class="f-group" id="ctx-group" hidden>
+      <legend class="f-head">How much text at once?</legend>
+      <div id="ctx" class="f-list"></div>
+      <label class="opt" title="llama.cpp: -ctk q8_0 -ctv q8_0 (needs flash attention). Roughly halves the conversation memory."><input type="checkbox" id="kv-q8"> <span>Save memory: store the conversation at 8 bits</span></label>
+      <a class="small" href="guide.html#fit-rule">What this changes</a>
     </fieldset>
     <details class="f-group f-more">
       <summary class="f-head">More options</summary>
